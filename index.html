@@ -456,11 +456,55 @@ const LS_KEY = 'memoplayer:v1';
 const audio = $('#audio');
 let pendingPlan = null;               // 反映待ちの {id, order, pos}（'playing' で確定するまで S.currentId は変えない）
 let userPaused = true;                // true=ユーザーが明示的に止めた（または何も再生していない）
-let expectedPause = false;            // 内部処理で意図的に pause() する直前に立てるフラグ
+let internalPauseAt = -1e9;           // アプリ自身が pause() した時刻（直後の 'pause' はアプリ外の停止と区別する）
 let recoveryFailCount = 0;
 let waitingTimer = null;
 const MAX_RECOVERY_TRIES = 3;
 let pendingSeek = 0, dragging = false, dragP = 0;
+let advancedFor = null;               // 曲末の少し手前で次へ進めた曲のID（ended での二重送り防止）
+let lastGood = {id: null, t: 0};      // 最後に正常に進んでいた再生位置（復帰時に使う）
+
+/* 再生用の音声データはメモリ上にも持つ（今の曲と前後の曲だけ）。
+   iOS では IndexedDB 由来の Blob URL がバックグラウンド復帰後などに読めなくなることがあり、
+   曲の途中停止や曲送り失敗の原因になるため、メモリ上の Blob を優先して使う。 */
+const memUrls = new Map();
+const MEM_MAX_BYTES = 60e6;
+const urlFor = id => memUrls.get(id) || S.urls.get(id);
+async function ensureMem(id){
+  if(!id) return null;
+  if(memUrls.has(id)) return memUrls.get(id);
+  const t = trackById(id); if(!t || (t.size || 0) > MEM_MAX_BYTES) return null;
+  const rec = await getOne('blobs', id); if(!rec || !rec.blob) return null;
+  const buf = await rec.blob.arrayBuffer();
+  if(memUrls.has(id)) return memUrls.get(id);
+  const url = URL.createObjectURL(new Blob([buf], {type: rec.blob.type || 'audio/mp4'}));
+  memUrls.set(id, url);
+  return url;
+}
+function neighborIds(){
+  const base = pendingPlan ? pendingPlan.pos : S.pos;
+  const ids = [];
+  if(base >= 0 && S.order.length){
+    if(base + 1 < S.order.length) ids.push(S.order[base + 1]);
+    else if(S.repeat === 'all') ids.push(S.order[0]);
+    if(base - 1 >= 0) ids.push(S.order[base - 1]);
+  }
+  return ids;
+}
+let prefetching = false;
+async function prefetchAround(){
+  if(prefetching || !db) return; prefetching = true;
+  try {
+    const cur = audio.dataset.trackId || S.currentId;
+    const want = [cur, ...neighborIds()].filter(Boolean);
+    for(const id of want){ try { await ensureMem(id); } catch(e){ log('prefetch-fail', {trackId:id, err: String(e && e.name || e)}); } }
+    const keep = new Set([...want, audio.dataset.trackId, pendingPlan && pendingPlan.id].filter(Boolean));
+    for(const [id, u] of memUrls){
+      if(keep.has(id) || u === audio.src) continue;
+      URL.revokeObjectURL(u); memUrls.delete(id);
+    }
+  } finally { prefetching = false; }
+}
 
 const LOG_KEY = 'memoplayer:playlog:v1';
 function log(kind, extra){
@@ -479,11 +523,11 @@ function log(kind, extra){
   } catch(e){}
 }
 
-// audio を意図的に pause() する直前に必ずこれを通す。実際に再生中だった（＝'pause' イベントが
-// 本当に発火する）ときだけ expectedPause を立てるので、フラグが消費されずに残って後の
-// 本物の異常停止を見逃す、という事故を防げる。
+// audio を意図的に pause() するときは必ずこれを通す。直後（1.5秒以内）に来る 'pause' は
+// アプリ自身の操作によるものとみなす。フラグ方式だと曲送りの連打などでフラグが残り、
+// 後の本物の停止を取りこぼすため、時刻で判定する。
 function markExpectedPause(){
-  if(!audio.paused) expectedPause = true;
+  internalPauseAt = performance.now();
   try { audio.pause(); } catch(e){}
 }
 function resetAudio(){
@@ -665,7 +709,7 @@ function playAll(shuffle){
 // S.currentId/S.pos やロック画面・画面表示の更新は 'playing' イベント確定後に行う
 // （autoplay:false のときは再生自体が起きないので、その場で確定させる）。
 function loadTrack(id, {autoplay = true, at = 0} = {}){
-  const url = S.urls.get(id), t = trackById(id);
+  const url = urlFor(id), t = trackById(id);
   if(!url || !t) return false;
   const idx = S.order.indexOf(id);
   const plan = {id, order: S.order, pos: idx >= 0 ? idx : Math.max(0, S.pos)};
@@ -675,6 +719,7 @@ function loadTrack(id, {autoplay = true, at = 0} = {}){
   audio.dataset.trackId = id;
   audio.loop = S.repeat === 'one';
   audio.defaultPlaybackRate = S.rate; audio.playbackRate = S.rate;
+  advancedFor = null;
   clearTimeout(waitingTimer);
   if(t.peaks === undefined){ S.peaksFirst = id; runPeaks(); }
   if(autoplay){
@@ -690,13 +735,16 @@ function loadTrack(id, {autoplay = true, at = 0} = {}){
     updatePosition();
     setProgress(at && t.duration ? at / t.duration : 0);
     drawWave(); renderList(); renderPlayer(); renderQueue(); renderLibrary();
+    prefetchAround();
   }
   return true;
 }
 function step(dir, auto = false){
   if(!S.order.length) return;
-  const wasPlaying = auto || !audio.paused;
-  let p = S.pos + dir;
+  // 前の曲送りがまだ 'playing' で確定していなくても、その曲を基準に進める（連打で同じ曲に戻らないように）
+  const wasPlaying = auto || !audio.paused || (!!pendingPlan && !userPaused);
+  const basePos = pendingPlan ? pendingPlan.pos : S.pos;
+  let p = basePos + dir;
   if(p >= S.order.length){
     if(S.repeat === 'all'){
       if(S.shuffle){ S.order = shuffled(S.queue); if(S.order.length > 1 && S.order[0] === S.currentId) S.order.push(S.order.shift()); }
@@ -715,6 +763,7 @@ function step(dir, auto = false){
   if(!loadTrack(S.order[p], {autoplay: wasPlaying})){
     S.order.splice(p, 1);
     if(p < S.pos) S.pos -= 1;
+    if(pendingPlan) pendingPlan = null;
     if(S.order.length) step(dir, auto);
   }
 }
@@ -723,7 +772,13 @@ function togglePlay(){
   if(!S.currentId){ const v = visibleTracks(); if(v.length) playAll(S.shuffle); return; }
   if(audio.paused){
     userPaused = false; recoveryFailCount = 0;
-    const p = audio.play(); if(p) p.catch(()=>{});
+    if(audio.error || !audio.currentSrc){
+      // 読み込みが壊れた状態からの再開は、曲を読み直す（同じ位置から）
+      log('play-reload', {via:'button'});
+      reloadCurrent();
+      return;
+    }
+    const p = audio.play(); if(p) p.catch(err => { log('play-rejected', {err: err && err.name}); });
     log('play', {via:'button'});
   } else {
     userPaused = true;
@@ -737,12 +792,15 @@ function toggleShuffle(){
     if(S.shuffle){ S.order = [S.currentId, ...shuffled(S.queue.filter(x => x !== S.currentId))]; S.pos = 0; }
     else { S.order = S.queue.slice(); S.pos = S.order.indexOf(S.currentId); }
   }
+  prefetchAround();
   toast(S.shuffle ? 'シャッフル オン' : 'シャッフル オフ', 1200);
   renderPlayer(); renderQueue(); renderListHead(); saveState();
 }
 function cycleRepeat(){
   S.repeat = {off:'all', all:'one', one:'off'}[S.repeat] || 'off';
   audio.loop = S.repeat === 'one';
+  advancedFor = null;
+  prefetchAround();
   toast({off:'リピート オフ', all:'全曲リピート', one:'1曲リピート'}[S.repeat], 1200);
   renderPlayer(); renderListHead(); saveState();
 }
@@ -791,10 +849,16 @@ audio.addEventListener('ended', onEnded);
 audio.addEventListener('timeupdate', onTimeUpdate);
 audio.addEventListener('ratechange', updatePosition);
 audio.addEventListener('seeked', updatePosition);
-audio.addEventListener('stalled', () => { log('stalled'); attemptRecovery('stalled'); });
-audio.addEventListener('waiting', () => { log('waiting'); armWaitingTimer(); });
-audio.addEventListener('canplay', () => clearTimeout(waitingTimer));
-audio.addEventListener('error', () => { log('error'); if(S.currentId) toast('この音声を再生できませんでした'); attemptRecovery('error'); });
+// Safari はメモリ上や端末内の音声でも 'stalled' を出すことがあり、そのたびに読み直すと
+// かえって再生が止まる。stalled / waiting は「実際に再生が進んでいない」ときだけ復帰させる。
+audio.addEventListener('stalled', () => { log('stalled'); armWatchdog('stalled'); });
+audio.addEventListener('waiting', () => { log('waiting'); armWatchdog('waiting'); });
+audio.addEventListener('error', () => {
+  const e = audio.error;
+  log('error', {code: e ? e.code : null, msg: e && e.message ? e.message : ''});
+  if(!audio.currentSrc) return;   // src を外しただけ（リセット時）のエラーは無視
+  attemptRecovery('error');
+});
 function onElPlaying(){
   clearTimeout(waitingTimer);
   const id = audio.dataset.trackId || null;
@@ -808,6 +872,7 @@ function onElPlaying(){
     if(idx >= 0) S.pos = idx;
   }
   recoveryFailCount = 0;
+  userPaused = false;
   const t = trackById(S.currentId);
   if(t) updateMediaSession(t);
   if(navigator.mediaSession) navigator.mediaSession.playbackState = 'playing';
@@ -817,6 +882,7 @@ function onElPlaying(){
   drawWave(); renderList(); renderPlayer(); renderQueue(); renderLibrary();
   saveState();
   log('playing');
+  prefetchAround();
 }
 function onPlayPauseChange(){
   const isPlaying = !audio.paused;
@@ -825,25 +891,41 @@ function onPlayPauseChange(){
   updatePosition(); renderPlayButtons(); renderListHead(); saveState();
 }
 function onActivePause(){
-  if(expectedPause){ expectedPause = false; return; }
+  if(performance.now() - internalPauseAt < 1500) return;
   if(userPaused) return;
   if(audio.ended) return;
-  attemptRecovery('pause');
+  // アプリ外の理由で止まった（イヤホンを外した・電話・他のアプリが音を出した など）。
+  // 勝手に再開するとスピーカーから音が出たりするので、ユーザーの一時停止として扱う。
+  userPaused = true;
+  log('external-pause');
+  renderPlayButtons(); renderListHead();
 }
 function onEnded(){
   log('ended');
   if(S.repeat === 'one') return;
+  if(advancedFor && advancedFor === audio.dataset.trackId) return;
   step(1, true);
 }
-function armWaitingTimer(){
+function armWatchdog(reason){
   clearTimeout(waitingTimer);
-  waitingTimer = setTimeout(() => attemptRecovery('waiting-timeout'), 5000);
+  const id = audio.dataset.trackId, t0 = audio.currentTime;
+  waitingTimer = setTimeout(() => {
+    if(userPaused || audio.dataset.trackId !== id) return;
+    const stuck = audio.paused || Math.abs(audio.currentTime - t0) < 0.25;
+    if(stuck) attemptRecovery(reason + '-timeout');
+    else log('watchdog-ok', {reason});
+  }, 6000);
 }
-function attemptRecovery(reason){
+async function reloadCurrent(){
+  const id = audio.dataset.trackId || S.currentId; if(!id) return;
+  const at = lastGood.id === id ? lastGood.t : (audio.currentTime || 0);
+  try { await ensureMem(id); } catch(e){}
+  loadTrack(id, {autoplay: true, at});
+}
+async function attemptRecovery(reason){
   if(userPaused) return;
   const id = audio.dataset.trackId || S.currentId; if(!id) return;
   const t = trackById(id); if(!t) return;
-  const url = S.urls.get(id); if(!url) return;
   if(recoveryFailCount >= MAX_RECOVERY_TRIES){
     log('recovery-giveup', {reason});
     userPaused = true;
@@ -852,9 +934,16 @@ function attemptRecovery(reason){
     return;
   }
   recoveryFailCount++;
-  const resumeAt = isFinite(audio.currentTime) ? audio.currentTime : 0;
-  log('recover', {reason, attempt: recoveryFailCount, at: resumeAt});
+  const resumeAt = lastGood.id === id ? lastGood.t : (isFinite(audio.currentTime) ? audio.currentTime : 0);
+  log('recover', {reason, attempt: recoveryFailCount, at: +resumeAt.toFixed(2)});
   clearTimeout(waitingTimer);
+  // 壊れた可能性のある URL は使わず、IndexedDB から読み直したメモリ上のデータで再生し直す
+  const stale = memUrls.get(id);
+  if(stale && audio.src === stale && reason.startsWith('error')){ URL.revokeObjectURL(stale); memUrls.delete(id); }
+  let url = null;
+  try { url = await ensureMem(id); } catch(e){ log('recover-read-fail', {err: String(e && e.name || e)}); }
+  url = url || S.urls.get(id);
+  if(!url || userPaused || (audio.dataset.trackId && audio.dataset.trackId !== id)) return;
   markExpectedPause();
   audio.src = url;
   audio.dataset.trackId = id;
@@ -868,6 +957,19 @@ function attemptRecovery(reason){
   const p = audio.play(); if(p) p.catch(()=>{});
 }
 function onTimeUpdate(){
+  const id = audio.dataset.trackId;
+  if(id && audio.currentTime > 0 && !audio.paused) lastGood = {id, t: audio.currentTime};
+  // 曲の終わり直前で次の曲へ進める（曲間の無音の間に iOS がアプリを止めて次の曲が始まらない問題の対策）
+  const d = audio.duration;
+  if(id && !userPaused && !audio.paused && S.repeat !== 'one' && advancedFor !== id && isFinite(d) && d > 2){
+    const remain = (d - audio.currentTime) / (audio.playbackRate || 1);
+    if(remain <= 0.4){
+      advancedFor = id;
+      log('early-advance', {remain: +remain.toFixed(2)});
+      step(1, true);
+      return;
+    }
+  }
   if(!document.hidden){
     if(!dragging && isFinite(audio.duration) && audio.duration > 0) setProgress(audio.currentTime / audio.duration);
     renderTimes();
@@ -879,8 +981,9 @@ if('mediaSession' in navigator){
   const h = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch(e){} };
   h('play', () => {
     userPaused = false; recoveryFailCount = 0;
-    if(audio.src){ const p = audio.play(); if(p) p.catch(()=>{}); }
     log('play', {via:'mediaSession'});
+    if(audio.error || !audio.currentSrc){ reloadCurrent(); return; }
+    const p = audio.play(); if(p) p.catch(err => { log('play-rejected', {err: err && err.name}); });
   });
   h('pause', () => {
     userPaused = true;
@@ -1029,6 +1132,7 @@ async function wipeAll(){
   resetAudio();
   await tx(['tracks','blobs','folders'], 'readwrite', x => { ['tracks','blobs','folders'].forEach(n => x.objectStore(n).clear()); });
   S.urls.forEach(u => URL.revokeObjectURL(u)); S.urls.clear();
+  memUrls.forEach(u => URL.revokeObjectURL(u)); memUrls.clear();
   Object.assign(S, {tracks:[], folders:[], queue:[], order:[], pos:-1, currentId:null, view:'all', libOpen:false, lastImport:null, addTarget:null});
   if(navigator.mediaSession) navigator.mediaSession.metadata = null;
   setProgress(0); closePlayer(); saveState(); render(); renderQueue(); toast('すべて削除しました');
@@ -1258,7 +1362,10 @@ async function deleteTracks(ids){
     S.currentId = null; S.pos = -1; setProgress(0); closePlayer();
     if(navigator.mediaSession) navigator.mediaSession.metadata = null;
   } else S.pos = S.order.indexOf(S.currentId);
-  ids.forEach(id => { const u = S.urls.get(id); if(u) URL.revokeObjectURL(u); S.urls.delete(id); });
+  ids.forEach(id => {
+    const u = S.urls.get(id); if(u) URL.revokeObjectURL(u); S.urls.delete(id);
+    const m = memUrls.get(id); if(m){ URL.revokeObjectURL(m); memUrls.delete(id); }
+  });
   S.selected.clear();
   toast(`${ids.length}曲を削除しました`);
   render(); renderQueue(); saveState();
@@ -1276,7 +1383,7 @@ function playNext(id){
   S.pos = S.order.indexOf(S.currentId);
   S.order.splice(S.pos + 1, 0, id);
   if(!S.queue.includes(id)) S.queue.push(id);
-  toast('次に再生します'); renderQueue(); saveState();
+  toast('次に再生します'); renderQueue(); saveState(); prefetchAround();
 }
 function trackMenu(id){
   const t = trackById(id); if(!t) return;
@@ -1499,9 +1606,10 @@ document.addEventListener('visibilitychange', () => {
   log('visibilitychange', {hidden: document.hidden});
   if(document.hidden) return;
   if(S.currentId && !userPaused && audio.paused){
-    if(audio.ended) step(1, true);
+    if(audio.ended && S.repeat !== 'one') step(1, true);
     else attemptRecovery('visibilitychange');
   }
+  prefetchAround();
   catchUpUI();
   runPeaks();
 });
@@ -1525,6 +1633,7 @@ document.addEventListener('visibilitychange', () => {
     S.order = (session.order || []).filter(ok);
     if(!S.order.includes(session.id)){ S.queue = [session.id]; S.order = [session.id]; }
     S.pos = S.order.indexOf(session.id);
+    try { await ensureMem(session.id); } catch(e){}
     loadTrack(session.id, {autoplay:false, at: session.time || 0});
   }
   render(); renderQueue();
