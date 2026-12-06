@@ -530,6 +530,13 @@ function markExpectedPause(){
   internalPauseAt = performance.now();
   try { audio.pause(); } catch(e){}
 }
+// 曲を差し替えてすぐ再生し直すときは pause() を呼ばない。
+// バックグラウンドで一度「停止」を挟むと、iOS が音を出していないアプリとみなして
+// 処理を止め、次の曲が無音のまま進まなくなるため。差し替えに伴う 'pause' だけ内部扱いにする。
+function markInternalSwitch(){ internalPauseAt = performance.now(); }
+
+// iOS に「音楽再生アプリ」であることを伝える（対応している iOS のみ）
+try { if(navigator.audioSession) navigator.audioSession.type = 'playback'; } catch(e){}
 function resetAudio(){
   markExpectedPause();
   try { audio.removeAttribute('src'); audio.load(); } catch(e){}
@@ -714,7 +721,7 @@ function loadTrack(id, {autoplay = true, at = 0} = {}){
   const idx = S.order.indexOf(id);
   const plan = {id, order: S.order, pos: idx >= 0 ? idx : Math.max(0, S.pos)};
   pendingSeek = at > 0 ? at : 0;
-  markExpectedPause();
+  if(autoplay) markInternalSwitch(); else markExpectedPause();
   audio.src = url;
   audio.dataset.trackId = id;
   audio.loop = S.repeat === 'one';
@@ -944,7 +951,7 @@ async function attemptRecovery(reason){
   try { url = await ensureMem(id); } catch(e){ log('recover-read-fail', {err: String(e && e.name || e)}); }
   url = url || S.urls.get(id);
   if(!url || userPaused || (audio.dataset.trackId && audio.dataset.trackId !== id)) return;
-  markExpectedPause();
+  markInternalSwitch();
   audio.src = url;
   audio.dataset.trackId = id;
   audio.loop = S.repeat === 'one';
@@ -961,7 +968,7 @@ function onTimeUpdate(){
   if(id && audio.currentTime > 0 && !audio.paused) lastGood = {id, t: audio.currentTime};
   // 曲の終わり直前で次の曲へ進める（曲間の無音の間に iOS がアプリを止めて次の曲が始まらない問題の対策）
   const d = audio.duration;
-  if(id && !userPaused && !audio.paused && S.repeat !== 'one' && advancedFor !== id && isFinite(d) && d > 2){
+  if(id && !pendingPlan && !userPaused && !audio.paused && S.repeat !== 'one' && advancedFor !== id && isFinite(d) && d > 2){
     const remain = (d - audio.currentTime) / (audio.playbackRate || 1);
     if(remain <= 0.4){
       advancedFor = id;
@@ -991,8 +998,32 @@ if('mediaSession' in navigator){
     log('pause', {via:'mediaSession'});
   });
   h('previoustrack', prev);
-  h('nexttrack', () => step(1));
-  h('seekto', d => { if(d.fastSeek && 'fastSeek' in audio) audio.fastSeek(d.seekTime); else audio.currentTime = d.seekTime; updatePosition(); });
+  h('nexttrack', () => { log('next', {via:'mediaSession'}); step(1); });
+  h('seekforward', d => lockSeekBy((d && d.seekOffset) || 10));
+  h('seekbackward', d => lockSeekBy(-((d && d.seekOffset) || 10)));
+  h('seekto', d => lockSeekTo(d && d.seekTime, d && d.fastSeek));
+}
+
+/* ロック画面からのシーク（10秒スキップ・シークバー）。iOS 任せにせず自前で処理する。
+   - 曲の切り替え中（新しい曲がまだ鳴り始めていない間）は無視する（連打で状態が壊れるのを防ぐ）
+   - 曲の終わりを越える早送りは、明示的に「次の曲へ」として扱う */
+function lockSeekTo(time, fast){
+  if(pendingPlan || !audio.dataset.trackId){ log('seek-ignored', {via:'mediaSession', reason: pendingPlan ? 'switching' : 'no-track'}); return; }
+  const d = audio.duration;
+  if(!isFinite(time) || !isFinite(d)) return;
+  if(time >= d - 0.5 && S.repeat !== 'one'){
+    log('seek-to-end', {via:'mediaSession'});
+    advancedFor = audio.dataset.trackId;
+    step(1, !audio.paused);
+    return;
+  }
+  time = Math.max(0, Math.min(d - 0.5, time));
+  if(fast && 'fastSeek' in audio) audio.fastSeek(time); else audio.currentTime = time;
+  updatePosition();
+}
+function lockSeekBy(offset){
+  log('seek', {via:'mediaSession', offset});
+  lockSeekTo((audio.currentTime || 0) + offset, false);
 }
 
 /* ---------- rendering ---------- */
