@@ -1632,6 +1632,26 @@ $('#pFwd').innerHTML = ic('fwd15');
 ['gesturestart','gesturechange','gestureend'].forEach(ev => document.addEventListener(ev, e => e.preventDefault(), {passive:false}));
 document.addEventListener('touchmove', e => { if(e.touches && e.touches.length > 1) e.preventDefault(); }, {passive:false});
 
+/* ダブルタップでの拡大を止める（スクロールする再生画面では CSS の指定だけでは効かないため）。
+   素早い2回目のタップは拡大の動きを止めたうえで、タップとしては普通に処理する（連打も効く）。 */
+let lastTapEnd = 0, tapStart = null;
+document.addEventListener('touchstart', e => {
+  const t = e.touches[0];
+  tapStart = (e.touches.length === 1 && t) ? {x: t.clientX, y: t.clientY} : null;
+}, {passive:true});
+document.addEventListener('touchend', e => {
+  const now = Date.now();
+  const quick = now - lastTapEnd < 350;
+  lastTapEnd = now;
+  if(!quick || e.touches.length) return;
+  const target = e.target;
+  if(!(target instanceof Element) || target.closest('input, textarea, select')) return;
+  const t = e.changedTouches && e.changedTouches[0];
+  const moved = !tapStart || !t || Math.hypot(t.clientX - tapStart.x, t.clientY - tapStart.y) > 10;
+  e.preventDefault();                 // 拡大を止める
+  if(!moved) target.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));   // 止めたタップを、ふつうのタップとして届ける
+}, {passive:false});
+
 /* ---------- foreground / background handling ---------- */
 function catchUpUI(){
   if(isFinite(audio.duration) && audio.duration > 0) setProgress(audio.currentTime / audio.duration);
