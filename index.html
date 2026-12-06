@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
@@ -25,7 +25,7 @@
   --tabbar-h:58px;
   color-scheme:dark;
 }
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;touch-action:manipulation}  /* manipulation = ダブルタップでの拡大をしない */
 html,body{margin:0;height:100%}
 body{background:var(--bg);color:var(--ink);font:15px/1.45 var(--font);-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}
 button,select{font:inherit;color:inherit}
@@ -1627,6 +1627,10 @@ $('#pPrev').innerHTML = ic('prev');
 $('#pNext').innerHTML = ic('next');
 $('#pBack').innerHTML = ic('back15');
 $('#pFwd').innerHTML = ic('fwd15');
+
+/* ピンチ操作での画面拡大を止める（アプリとして使うため） */
+['gesturestart','gesturechange','gestureend'].forEach(ev => document.addEventListener(ev, e => e.preventDefault(), {passive:false}));
+document.addEventListener('touchmove', e => { if(e.touches && e.touches.length > 1) e.preventDefault(); }, {passive:false});
 
 /* ---------- foreground / background handling ---------- */
 function catchUpUI(){
