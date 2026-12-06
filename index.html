@@ -460,7 +460,26 @@ let internalPauseAt = -1e9;           // アプリ自身が pause() した時刻
 let recoveryFailCount = 0;
 let waitingTimer = null;
 const MAX_RECOVERY_TRIES = 3;
-let pendingSeek = 0, dragging = false, dragP = 0;
+let dragging = false, dragP = 0;
+/* 再開したい再生位置 {id, t}。iOS は読み込み直後のシークを無視することがあるので、
+   実際にその位置で鳴り始めたのを確認できるまで何度か当て直す */
+let seekTarget = null;
+function applySeekTarget(where){
+  if(!seekTarget) return;
+  if(seekTarget.id !== audio.dataset.trackId){ seekTarget = null; return; }
+  const d = audio.duration; if(!isFinite(d) || d <= 0) return;
+  const t = Math.max(0, Math.min(seekTarget.t, d - 0.5));
+  if(Math.abs(audio.currentTime - t) > 1){
+    seekTarget.tries = (seekTarget.tries || 0) + 1;
+    if(seekTarget.tries > 8){ log('restore-seek-giveup', {where}); seekTarget = null; return; }
+    try { audio.currentTime = t; log('restore-seek', {where, to: +t.toFixed(1)}); } catch(e){}
+  } else if(!audio.paused){
+    seekTarget = null;              // 目的の位置で再生できている
+  }
+}
+const clearSeekTarget = () => { seekTarget = null; };
+// 曲の切り替え待ち（新しい曲がまだ鳴り始めていない）状態か。8秒以上たったものは失敗とみなす
+const isSwitching = () => !!pendingPlan && Date.now() - (pendingPlan.at || 0) < 8000;
 let advancedFor = null;               // 曲末の少し手前で次へ進めた曲のID（ended での二重送り防止）
 let lastGood = {id: null, t: 0};      // 最後に正常に進んでいた再生位置（復帰時に使う）
 
@@ -601,7 +620,7 @@ function saveState(){
   try {
     localStorage.setItem(LS_KEY, JSON.stringify({
       shuffle:S.shuffle, repeat:S.repeat, rate:S.rate, sort:S.sort, view:S.view, tab:S.tab, libOpen:S.libOpen, addTarget:S.addTarget,
-      session: S.currentId ? {queue:S.queue, order:S.order, id:S.currentId, time:audio.currentTime || pendingSeek || 0} : null
+      session: S.currentId ? {queue:S.queue, order:S.order, id:S.currentId, time: (seekTarget && seekTarget.id === S.currentId) ? seekTarget.t : (audio.currentTime || 0)} : null
     }));
   } catch(e){}
 }
@@ -719,8 +738,9 @@ function loadTrack(id, {autoplay = true, at = 0} = {}){
   const url = urlFor(id), t = trackById(id);
   if(!url || !t) return false;
   const idx = S.order.indexOf(id);
-  const plan = {id, order: S.order, pos: idx >= 0 ? idx : Math.max(0, S.pos)};
-  pendingSeek = at > 0 ? at : 0;
+  const plan = {id, order: S.order, pos: idx >= 0 ? idx : Math.max(0, S.pos), at: Date.now()};
+  seekTarget = at > 0 ? {id, t: at} : null;
+  lastGood = {id, t: at > 0 ? at : 0};
   if(autoplay) markInternalSwitch(); else markExpectedPause();
   audio.src = url;
   audio.dataset.trackId = id;
@@ -774,24 +794,36 @@ function step(dir, auto = false){
     if(S.order.length) step(dir, auto);
   }
 }
-function prev(){ if(audio.currentTime > 3){ audio.currentTime = 0; updatePosition(); } else step(-1); }
+function prev(){ if(audio.currentTime > 3){ clearSeekTarget(); audio.currentTime = 0; updatePosition(); } else step(-1); }
 function togglePlay(){
   if(!S.currentId){ const v = visibleTracks(); if(v.length) playAll(S.shuffle); return; }
   if(audio.paused){
-    userPaused = false; recoveryFailCount = 0;
-    if(audio.error || !audio.currentSrc){
-      // 読み込みが壊れた状態からの再開は、曲を読み直す（同じ位置から）
-      log('play-reload', {via:'button'});
-      reloadCurrent();
-      return;
-    }
-    const p = audio.play(); if(p) p.catch(err => { log('play-rejected', {err: err && err.name}); });
-    log('play', {via:'button'});
+    resumePlay('button');
   } else {
     userPaused = true;
     markExpectedPause();
     log('pause', {via:'button'});
   }
+}
+// 一時停止からの再開（画面のボタン・ロック画面の再生ボタン共通）
+function resumePlay(via){
+  userPaused = false; recoveryFailCount = 0;
+  if(pendingPlan && !isSwitching()){ log('stale-switch-cleared'); pendingPlan = null; }
+  if(audio.error || !audio.getAttribute('src')){
+    // 読み込みが壊れた状態からの再開は、曲を読み直す（同じ位置から）
+    log('play-reload', {via});
+    reloadCurrent();
+    return;
+  }
+  // 他アプリに中断されたあと、iOS が再生位置を先頭に戻してしまうことがある → 直前の位置から再開
+  const id = audio.dataset.trackId;
+  if(!seekTarget && id && lastGood.id === id && lastGood.t > 2 && audio.currentTime < 0.5){
+    seekTarget = {id, t: lastGood.t};
+    log('resume-from', {at: +lastGood.t.toFixed(1)});
+  }
+  applySeekTarget('resume');
+  const p = audio.play(); if(p) p.catch(err => { log('play-rejected', {err: err && err.name}); });
+  log('play', {via});
 }
 function toggleShuffle(){
   S.shuffle = !S.shuffle;
@@ -819,6 +851,7 @@ function cycleRate(){
 function skip(sec){
   if(!S.currentId) return;
   const d = isFinite(audio.duration) ? audio.duration : Infinity;
+  clearSeekTarget();
   audio.currentTime = Math.max(0, Math.min(d - .1, audio.currentTime + sec));
   updatePosition();
 }
@@ -843,7 +876,7 @@ function updatePosition(){
 /* ---------- element event handling ---------- */
 let lastSave = 0;
 audio.addEventListener('loadedmetadata', () => {
-  if(pendingSeek){ try { audio.currentTime = Math.min(pendingSeek, audio.duration - .5); } catch(e){} pendingSeek = 0; }
+  applySeekTarget('loadedmetadata');
   audio.playbackRate = S.rate;
   const t = trackById(audio.dataset.trackId);
   if(t && isFinite(audio.duration) && Math.abs((t.duration||0) - audio.duration) > .5){ t.duration = audio.duration; saveTrack(t).catch(()=>{}); updateRowDuration(t); }
@@ -855,7 +888,12 @@ audio.addEventListener('playing', onElPlaying);
 audio.addEventListener('ended', onEnded);
 audio.addEventListener('timeupdate', onTimeUpdate);
 audio.addEventListener('ratechange', updatePosition);
-audio.addEventListener('seeked', updatePosition);
+audio.addEventListener('canplay', () => applySeekTarget('canplay'));
+audio.addEventListener('seeked', () => {
+  // 再開位置への移動待ちでなければ、今の位置を「最後の正常な位置」として覚える（一時停止中のシークも含む）
+  if(!seekTarget && audio.dataset.trackId) lastGood = {id: audio.dataset.trackId, t: audio.currentTime};
+  updatePosition();
+});
 // Safari はメモリ上や端末内の音声でも 'stalled' を出すことがあり、そのたびに読み直すと
 // かえって再生が止まる。stalled / waiting は「実際に再生が進んでいない」ときだけ復帰させる。
 audio.addEventListener('stalled', () => { log('stalled'); armWatchdog('stalled'); });
@@ -868,6 +906,7 @@ audio.addEventListener('error', () => {
 });
 function onElPlaying(){
   clearTimeout(waitingTimer);
+  applySeekTarget('playing');
   const id = audio.dataset.trackId || null;
   if(pendingPlan && pendingPlan.id === id){
     if(pendingPlan.order !== S.order) S.order = pendingPlan.order;
@@ -923,10 +962,10 @@ function armWatchdog(reason){
     else log('watchdog-ok', {reason});
   }, 6000);
 }
-async function reloadCurrent(){
+function reloadCurrent(){
   const id = audio.dataset.trackId || S.currentId; if(!id) return;
-  const at = lastGood.id === id ? lastGood.t : (audio.currentTime || 0);
-  try { await ensureMem(id); } catch(e){}
+  const at = (seekTarget && seekTarget.id === id) ? seekTarget.t : lastGood.id === id ? lastGood.t : (audio.currentTime || 0);
+  // タップの直後にそのまま再生を始める（待ちを挟むと iOS に再生を拒否されることがある）
   loadTrack(id, {autoplay: true, at});
 }
 async function attemptRecovery(reason){
@@ -941,7 +980,7 @@ async function attemptRecovery(reason){
     return;
   }
   recoveryFailCount++;
-  const resumeAt = lastGood.id === id ? lastGood.t : (isFinite(audio.currentTime) ? audio.currentTime : 0);
+  const resumeAt = (seekTarget && seekTarget.id === id) ? seekTarget.t : lastGood.id === id ? lastGood.t : (isFinite(audio.currentTime) ? audio.currentTime : 0);
   log('recover', {reason, attempt: recoveryFailCount, at: +resumeAt.toFixed(2)});
   clearTimeout(waitingTimer);
   // 壊れた可能性のある URL は使わず、IndexedDB から読み直したメモリ上のデータで再生し直す
@@ -956,19 +995,20 @@ async function attemptRecovery(reason){
   audio.dataset.trackId = id;
   audio.loop = S.repeat === 'one';
   audio.defaultPlaybackRate = S.rate; audio.playbackRate = S.rate;
-  pendingSeek = resumeAt;
+  seekTarget = resumeAt > 0 ? {id, t: resumeAt} : null;
   if(!pendingPlan || pendingPlan.id !== id){
     const idx = S.order.indexOf(id);
-    pendingPlan = {id, order: S.order, pos: idx >= 0 ? idx : S.pos};
+    pendingPlan = {id, order: S.order, pos: idx >= 0 ? idx : S.pos, at: Date.now()};
   }
   const p = audio.play(); if(p) p.catch(()=>{});
 }
 function onTimeUpdate(){
   const id = audio.dataset.trackId;
-  if(id && audio.currentTime > 0 && !audio.paused) lastGood = {id, t: audio.currentTime};
+  if(seekTarget && !audio.paused) applySeekTarget('timeupdate');
+  if(id && !seekTarget && audio.currentTime > 0 && !audio.paused) lastGood = {id, t: audio.currentTime};
   // 曲の終わり直前で次の曲へ進める（曲間の無音の間に iOS がアプリを止めて次の曲が始まらない問題の対策）
   const d = audio.duration;
-  if(id && !pendingPlan && !userPaused && !audio.paused && S.repeat !== 'one' && advancedFor !== id && isFinite(d) && d > 2){
+  if(id && !isSwitching() && !seekTarget && !userPaused && !audio.paused && S.repeat !== 'one' && advancedFor !== id && isFinite(d) && d > 2){
     const remain = (d - audio.currentTime) / (audio.playbackRate || 1);
     if(remain <= 0.4){
       advancedFor = id;
@@ -987,10 +1027,7 @@ function onTimeUpdate(){
 if('mediaSession' in navigator){
   const h = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch(e){} };
   h('play', () => {
-    userPaused = false; recoveryFailCount = 0;
-    log('play', {via:'mediaSession'});
-    if(audio.error || !audio.currentSrc){ reloadCurrent(); return; }
-    const p = audio.play(); if(p) p.catch(err => { log('play-rejected', {err: err && err.name}); });
+    resumePlay('mediaSession');
   });
   h('pause', () => {
     userPaused = true;
@@ -1008,7 +1045,8 @@ if('mediaSession' in navigator){
    - 曲の切り替え中（新しい曲がまだ鳴り始めていない間）は無視する（連打で状態が壊れるのを防ぐ）
    - 曲の終わりを越える早送りは、明示的に「次の曲へ」として扱う */
 function lockSeekTo(time, fast){
-  if(pendingPlan || !audio.dataset.trackId){ log('seek-ignored', {via:'mediaSession', reason: pendingPlan ? 'switching' : 'no-track'}); return; }
+  if(isSwitching() || !audio.dataset.trackId){ log('seek-ignored', {via:'mediaSession', reason: audio.dataset.trackId ? 'switching' : 'no-track'}); return; }
+  clearSeekTarget();
   const d = audio.duration;
   if(!isFinite(time) || !isFinite(d)) return;
   if(time >= d - 0.5 && S.repeat !== 'one'){
@@ -1450,7 +1488,7 @@ const wave = $('#wave');
 function ratioAt(e){ const r = wave.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)); }
 wave.addEventListener('pointerdown', e => { if(!S.currentId) return; dragging = true; wave.setPointerCapture(e.pointerId); dragP = ratioAt(e); setProgress(dragP); renderTimes(); });
 wave.addEventListener('pointermove', e => { if(!dragging) return; dragP = ratioAt(e); setProgress(dragP); renderTimes(); });
-const endDrag = () => { if(!dragging) return; dragging = false; if(isFinite(audio.duration)) audio.currentTime = dragP * audio.duration; else pendingSeek = 0; updatePosition(); renderTimes(); };
+const endDrag = () => { if(!dragging) return; dragging = false; clearSeekTarget(); if(isFinite(audio.duration)) audio.currentTime = dragP * audio.duration; updatePosition(); renderTimes(); };
 wave.addEventListener('pointerup', endDrag);
 wave.addEventListener('pointercancel', () => { dragging = false; });
 wave.addEventListener('keydown', e => { if(e.key === 'ArrowLeft'){ skip(-5); e.preventDefault(); } if(e.key === 'ArrowRight'){ skip(5); e.preventDefault(); } });
