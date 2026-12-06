@@ -528,7 +528,7 @@ async function prefetchAround(){
 }
 
 const LOG_KEY = 'memoplayer:playlog:v1';
-const APP_VERSION = '2026-12-06d';
+const APP_VERSION = '2026-12-06e';
 /* 再開位置つきの src。URL 末尾の #t=秒 はブラウザ標準の「この位置から再生」の指定で、
    読み込み後のシーク（iOS が無視することがある）に頼らずに続きから鳴らせる */
 const srcWithStart = (url, at) => at > 0.5 ? `${url}#t=${at.toFixed(2)}` : url;
@@ -560,6 +560,31 @@ function markExpectedPause(){
 // バックグラウンドで一度「停止」を挟むと、iOS が音を出していないアプリとみなして
 // 処理を止め、次の曲が無音のまま進まなくなるため。差し替えに伴う 'pause' だけ内部扱いにする。
 function markInternalSwitch(){ internalPauseAt = performance.now(); }
+// 曲を差し替える前の処理。画面を開いているときは今まで通り一度止めてから差し替える
+// （止めずに差し替えると、iOS が新しい曲を鳴らし始めないことがある）。
+// バックグラウンドのときだけ、止めずに差し替える（止めるとアプリごと止められるため）。
+function prepareSwitch(){ if(document.hidden) markInternalSwitch(); else markExpectedPause(); }
+
+/* 曲を切り替えたのに鳴り始めない場合の見張り。
+   3秒たっても鳴らなければ、読み込み直して再生し直す。それでもだめなら曲データを読み直す。 */
+let startTimer = null;
+function armStartWatchdog(id, stage = 1){
+  clearTimeout(startTimer);
+  startTimer = setTimeout(() => {
+    if(userPaused || audio.dataset.trackId !== id || !pendingPlan || pendingPlan.id !== id) return;
+    if(!audio.paused && audio.currentTime > 0.3) return;      // もう進んでいる
+    log('start-timeout', {stage, ready: audio.readyState, t: +(audio.currentTime || 0).toFixed(2)});
+    if(stage === 1){
+      markExpectedPause();
+      try { audio.load(); } catch(e){}
+      const p = audio.play(); if(p) p.catch(err => log('play-rejected', {err: err && err.name, via:'retry'}));
+      armStartWatchdog(id, 2);
+    } else {
+      pendingPlan.at = Date.now();
+      attemptRecovery('start-timeout');
+    }
+  }, 3000);
+}
 
 // iOS に「音楽再生アプリ」であることを伝える（対応している iOS のみ）
 try { if(navigator.audioSession) navigator.audioSession.type = 'playback'; } catch(e){}
@@ -748,7 +773,7 @@ function loadTrack(id, {autoplay = true, at = 0} = {}){
   const plan = {id, order: S.order, pos: idx >= 0 ? idx : Math.max(0, S.pos), at: Date.now()};
   seekTarget = at > 0 ? {id, t: at} : null;
   lastGood = {id, t: at > 0 ? at : 0};
-  if(autoplay) markInternalSwitch(); else markExpectedPause();
+  if(autoplay) prepareSwitch(); else markExpectedPause();
   audio.src = srcWithStart(url, at);
   audio.dataset.trackId = id;
   audio.loop = S.repeat === 'one';
@@ -759,8 +784,9 @@ function loadTrack(id, {autoplay = true, at = 0} = {}){
   if(autoplay){
     userPaused = false; recoveryFailCount = 0;
     pendingPlan = plan;
-    const p = audio.play(); if(p) p.catch(err => { if(err.name !== 'AbortError') console.warn(err); });
+    const p = audio.play(); if(p) p.catch(err => { if(err.name !== 'AbortError') log('play-rejected', {err: err.name, via:'loadTrack'}); });
     log('play', {via:'loadTrack'});
+    armStartWatchdog(id);
   } else {
     pendingPlan = null;
     S.order = plan.order; S.pos = plan.pos; S.currentId = id;
@@ -909,7 +935,7 @@ audio.addEventListener('error', () => {
   attemptRecovery('error');
 });
 function onElPlaying(){
-  clearTimeout(waitingTimer);
+  clearTimeout(waitingTimer); clearTimeout(startTimer);
   applySeekTarget('playing');
   const id = audio.dataset.trackId || null;
   if(pendingPlan && pendingPlan.id === id){
@@ -994,7 +1020,7 @@ async function attemptRecovery(reason){
   try { url = await ensureMem(id); } catch(e){ log('recover-read-fail', {err: String(e && e.name || e)}); }
   url = url || S.urls.get(id);
   if(!url || userPaused || (audio.dataset.trackId && audio.dataset.trackId !== id)) return;
-  markInternalSwitch();
+  prepareSwitch();
   audio.src = srcWithStart(url, resumeAt);
   audio.dataset.trackId = id;
   audio.loop = S.repeat === 'one';
